@@ -67,6 +67,7 @@ tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 .task { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
 .task > span { min-width: 0; }
+.task > button.link { white-space: nowrap; flex: none; }
 .task-body { flex: 1; }
 .task-store { font-weight: 600; display: block; }
 .task-change { white-space: nowrap; flex: none; }
