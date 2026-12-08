@@ -464,6 +464,11 @@ async function viewStore(id) {
       <div class="timeline" id="tl"></div>
     </div>
     <div>
+      <div class="panel"><div class="row"><h2 style="margin:0">People</h2><span class="spacer"></span><button class="link" id="addperson">+ Add</button></div>
+        <div id="people">${contacts.data.map((c) => `<div class="task" data-person="${c.id}"><span><b>${esc(c.name)}</b>${c.title ? ` <span class="muted small">${esc(c.title)}</span>` : ''}
+          <div class="small">${c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a> ` : ''}${c.phone ? esc(c.phone) : ''}</div>${c.background ? `<div class="small muted">${esc(c.background)}</div>` : ''}</span>
+          <span class="spacer"></span><button class="link small" data-editperson="${c.id}">Edit</button></div>`).join('') || '<p class="muted small">No people yet.</p>'}</div>
+      </div>
       <div class="panel" id="infopanel">
         <dl class="kv">
           ${s.email ? `<dt>Email</dt><dd><a href="mailto:${esc(s.email)}">${esc(s.email)}</a></dd>` : ''}
@@ -503,11 +508,6 @@ async function viewStore(id) {
         ${sibs.map((k) => `<div class="task"><span class="muted small">Same account:</span> <span>${rl(k)}</span></div>`).join('')}
         ${!parent && !kids.length ? '<p class="muted small">Not linked to other stores. Use Link for chains or one owner with several locations.</p>' : ''}
         <div id="relbox" hidden><input type="search" id="relq" placeholder="Search for the related store…" style="width:100%;margin-top:6px"><div id="relres"></div></div>
-      </div>
-      <div class="panel"><div class="row"><h2 style="margin:0">People</h2><span class="spacer"></span><button class="link" id="addperson">+ Add</button></div>
-        <div id="people">${contacts.data.map((c) => `<div class="task" data-person="${c.id}"><span><b>${esc(c.name)}</b>${c.title ? ` <span class="muted small">${esc(c.title)}</span>` : ''}
-          <div class="small">${c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a> ` : ''}${c.phone ? esc(c.phone) : ''}</div>${c.background ? `<div class="small muted">${esc(c.background)}</div>` : ''}</span>
-          <span class="spacer"></span><button class="link small" data-editperson="${c.id}">Edit</button></div>`).join('') || '<p class="muted small">No people yet.</p>'}</div>
       </div>
       <div class="panel row"><button class="ghost" id="archstore">${s.archived_at ? 'Bring back from archive' : 'Archive this store'}</button><span class="spacer"></span><button class="link" id="delstore" style="color:var(--danger)">Delete this store…</button></div>
     </div>
