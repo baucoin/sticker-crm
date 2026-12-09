@@ -36,6 +36,9 @@ button.danger { background: var(--danger); color: #fff; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
 .grid2 { display: grid; grid-template-columns: 1fr 320px; gap: 16px; align-items: start; }
 @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+/* Store page: People box first in the right column, so names and numbers are easy to see during calls */
+.grid2 > div:last-child { display: flex; flex-direction: column; }
+.grid2 > div:last-child > .panel:has(#people) { order: -1; }
 body.wide main { max-width: 1680px; }
 .grid3 { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (max-width: 1100px) { .grid3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .grid3 > div:first-child { grid-column: 1 / -1; } }
@@ -64,6 +67,7 @@ tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
 .task { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
 .task > span { min-width: 0; }
+.task > button.link { white-space: nowrap; flex: none; }
 .task-body { flex: 1; }
 .task-store { font-weight: 600; display: block; }
 .task-change { white-space: nowrap; flex: none; }
