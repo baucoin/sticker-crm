@@ -2,7 +2,7 @@
 // so Claude can read and log to the CRM. Secrets (set with `wrangler secret put`):
 //   SUPABASE_URL, SUPABASE_ANON_KEY, CRM_KEY (matches private.settings crm_key), MCP_SECRET
 
-const SERVER_INFO = { name: 'sticker-art-crm', version: '1.0.0' };
+const SERVER_INFO = { name: 'sticker-art-crm', version: '1.1.0' };
 
 export default {
   async fetch(req, env) {
@@ -42,6 +42,8 @@ const enc = encodeURIComponent;
 const clean = (s) => String(s).replace(/[%,()*]/g, ' ').trim();
 // escape text for a LIKE pattern, and build an "or" filter matching it in any of cols (quoted so commas/parentheses work)
 const likeEsc = (q) => String(q).trim().replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '\\%').replace(/_/g, '\\_').replace(/\*/g, ' ');
+// escape text for a plain (unquoted) ilike filter that should match exactly, ignoring case
+const plainLike = (q) => String(q).trim().replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_').replace(/\*/g, ' ');
 const STOP = new Set(['the', 'and', 'of', 'a', '&', 'inc', 'llc', 'co']);
 const qWords = (q) => String(q).toLowerCase().split(/[\s,/&+-]+/).filter((w) => w && !STOP.has(w)).map((w) => (w.length > 4 && w.endsWith('s') ? w.slice(0, -1) : w));
 // every word must match one of the columns: and=(or(...),or(...))
@@ -216,14 +218,52 @@ const TOOLS = [
   },
   {
     name: 'add_contact',
-    description: 'Add or update a person at a store (matched by email or name).',
-    inputSchema: { type: 'object', properties: { store: { type: 'string' }, name: { type: 'string' }, title: { type: 'string' }, email: { type: 'string' }, phone: { type: 'string' }, background: { type: 'string' } }, required: ['store', 'name'] },
+    description: 'Add or update a person at a store. Matches an existing person by contact_id, then email, then name at the same store, so adding an email to someone already saved updates them instead of making a copy.',
+    inputSchema: { type: 'object', properties: { store: { type: 'string' }, contact_id: { type: 'string', description: 'Update this exact contact (from get_store)' }, name: { type: 'string' }, title: { type: 'string' }, email: { type: 'string' }, phone: { type: 'string' }, background: { type: 'string' } }, required: ['store', 'name'] },
     async run(env, a) {
       const s = await findStore(env, a.store);
       const rec = pick(a, ['name', 'title', 'email', 'phone', 'background']);
-      const q = a.email ? `email=ilike.${enc(a.email)}` : `name=ilike.${enc(clean(a.name))}`;
-      const ex = await db(env, `contacts?store_id=eq.${s.id}&${q}&select=id`);
+      let ex = [];
+      if (a.contact_id) {
+        ex = await db(env, `contacts?id=eq.${enc(a.contact_id)}&store_id=eq.${s.id}&select=id`);
+        if (!ex[0]) throw new Error(`No contact ${a.contact_id} at ${s.name}.`);
+      }
+      if (!ex[0] && a.email) ex = await db(env, `contacts?store_id=eq.${s.id}&email=ilike.${enc(plainLike(a.email))}&select=id`);
+      if (!ex[0]) {
+        // same name at the same store: prefer the record with no email yet, so a new email fills it in
+        const byName = await db(env, `contacts?store_id=eq.${s.id}&name=ilike.${enc(plainLike(a.name))}&select=id,email&order=created_at`);
+        ex = byName.filter((c) => !c.email).concat(byName.filter((c) => c.email));
+      }
       return ex[0] ? db(env, `contacts?id=eq.${ex[0].id}`, { method: 'PATCH', body: rec }) : db(env, 'contacts', { method: 'POST', body: { ...rec, store_id: s.id } });
+    },
+  },
+  {
+    name: 'merge_contacts',
+    description: 'Merge a duplicate person into the one to keep: fills the kept record\'s blank fields from the duplicate, moves the duplicate\'s timeline entries to the kept record, then deletes the duplicate.',
+    inputSchema: { type: 'object', properties: { keep_id: { type: 'string', description: 'Contact id to keep' }, remove_id: { type: 'string', description: 'Duplicate contact id to delete' } }, required: ['keep_id', 'remove_id'] },
+    async run(env, a) {
+      if (a.keep_id === a.remove_id) throw new Error('keep_id and remove_id are the same contact.');
+      const [k] = await db(env, `contacts?id=eq.${enc(a.keep_id)}&select=*`);
+      const [r] = await db(env, `contacts?id=eq.${enc(a.remove_id)}&select=*`);
+      if (!k) throw new Error(`No contact ${a.keep_id}.`);
+      if (!r) throw new Error(`No contact ${a.remove_id}.`);
+      if (k.store_id !== r.store_id) throw new Error('These contacts are at different stores. Merge only duplicates at the same store.');
+      const fill = {};
+      for (const f of ['title', 'email', 'phone', 'background']) if (!k[f] && r[f]) fill[f] = r[f];
+      if (Object.keys(fill).length) await db(env, `contacts?id=eq.${k.id}`, { method: 'PATCH', body: fill });
+      await db(env, `timeline?contact_id=eq.${r.id}`, { method: 'PATCH', body: { contact_id: k.id }, prefer: 'return=minimal' });
+      await db(env, `contacts?id=eq.${r.id}`, { method: 'DELETE', prefer: 'return=minimal' });
+      return { kept: (await db(env, `contacts?id=eq.${k.id}&select=id,name,title,email,phone,background`))[0], deleted: { id: r.id, name: r.name } };
+    },
+  },
+  {
+    name: 'delete_contact',
+    description: 'Delete a person from a store (for example an empty duplicate). Timeline entries stay on the store. If the person is a duplicate of someone else, use merge_contacts instead.',
+    inputSchema: { type: 'object', properties: { contact_id: { type: 'string' } }, required: ['contact_id'] },
+    async run(env, a) {
+      const r = await db(env, `contacts?id=eq.${enc(a.contact_id)}`, { method: 'DELETE' });
+      if (!r?.length) throw new Error(`No contact ${a.contact_id}.`);
+      return { deleted: r.map((c) => ({ id: c.id, name: c.name, store_id: c.store_id })) };
     },
   },
   {
