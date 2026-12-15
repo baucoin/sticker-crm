@@ -94,8 +94,25 @@ function viewLogin() {
       <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
       <button>Sign in</button>
     </form>
+    <div class="stack" style="margin-top:12px">
+      <button type="button" class="ghost" id="googlein" hidden>Sign in with Google</button>
+      <button type="button" class="link small" id="emaillink">Forgot your password? Email me a sign-in link</button>
+    </div>
   </div>`;
   const f = document.getElementById('loginform');
+  const back = location.origin + '/';
+  // The Google button shows only once Google sign-in is turned on in Supabase
+  fetch(cfg.supabaseUrl + '/auth/v1/settings', { headers: { apikey: cfg.supabaseAnonKey } }).then((r) => r.json())
+    .then((x) => { if (x?.external?.google) document.getElementById('googlein').hidden = false; }).catch(() => {});
+  document.getElementById('googlein').onclick = async () => {
+    const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: back } });
+    if (error) toast(error.message);
+  };
+  document.getElementById('emaillink').onclick = async () => {
+    if (!f.email.value) return toast('Type your email first');
+    const { error } = await sb.auth.signInWithOtp({ email: f.email.value, options: { shouldCreateUser: false, emailRedirectTo: back } });
+    toast(error ? error.message : 'Check your email for a sign-in link');
+  };
   f.onsubmit = async (e) => {
     e.preventDefault();
     const { error } = await sb.auth.signInWithPassword({ email: f.email.value, password: f.password.value });
