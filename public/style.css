@@ -109,8 +109,14 @@ button:disabled { opacity: .6; cursor: default; }
 .qs-drop a:hover, .qs-drop a.on { background: var(--chip); }
 .qs-drop .qs-all { color: var(--accent); font-size: 13px; }
 
-.fu-next { padding: 8px 10px; margin: 8px 0; background: var(--bg, #f6f7f9); border-left: 3px solid #2f7d4f; border-radius: 6px; }
-.fu-next input[type=date] { font-size: 12px; padding: 1px 4px; }
+.fu-first > .task { background: var(--bg, #f6f7f9); border-left: 3px solid var(--accent); border-radius: 6px; padding: 8px 10px; margin: 6px 0; border-bottom: 0; }
+.fu-first .task-title { font-weight: 600; }
+.fu-empty { padding: 8px 10px; margin: 8px 0; border-left: 3px solid var(--warn); background: var(--bg, #f6f7f9); border-radius: 6px; color: var(--warn); font-weight: 600; }
+.fu-add { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.fu-add input[name=title] { width: 100%; }
+.fu-add .row input[type=date] { flex: 1; }
+.fu-quick button { padding: 0; }
+#nextpanel.fu-nudge { outline: 2px solid var(--warn); outline-offset: 2px; }
 
 .today-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 0.9fr); }
 .today-panel { border: 1px solid var(--accent, #2f7d4f); border-top: 4px solid var(--accent, #2f7d4f); box-shadow: 0 2px 8px rgba(0,0,0,.06); }
