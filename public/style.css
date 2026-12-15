@@ -120,3 +120,20 @@ button:disabled { opacity: .6; cursor: default; }
 details.panel > summary { cursor: pointer; list-style: revert; }
 @media (max-width: 1100px) { .today-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .today-grid > div:first-child { grid-column: auto; } .today-grid > .col-today { grid-column: 1 / -1; order: -1; } }
 @media (max-width: 700px) { .today-grid { grid-template-columns: 1fr; } }
+
+/* Store timeline: "Your story" vs "Claude's notes" (12/15) */
+.story { border-left: 4px solid var(--accent); }
+.story-text { white-space: pre-wrap; margin: 6px 0; font-size: 15px; line-height: 1.45; }
+.story-facts { margin-top: 6px; }
+.story-next { margin-top: 4px; font-weight: 600; }
+.tl-head { margin: 14px 0 6px; }
+.tabs { display: flex; gap: 4px; background: var(--chip); padding: 3px; border-radius: 9px; }
+.tabs .tab { background: transparent; color: var(--muted); border: 0; padding: 6px 12px; border-radius: 7px; font-weight: 600; }
+.tabs .tab.on { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+.tl-hint:empty { display: none; }
+.entry.internal { background: transparent; border-style: dashed; }
+.entry.internal .body { color: var(--muted); font-size: 13px; }
+.entry .body.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
+.entry .move { opacity: 0; transition: opacity .15s; }
+.entry:hover .move, .entry .move:focus { opacity: 1; }
+@media (hover: none) { .entry .move { opacity: 1; } }
