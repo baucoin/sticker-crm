@@ -160,7 +160,7 @@ async function viewToday() {
   const [tasks, follow, recent, ordersRecent] = await Promise.all([
     sb.from('tasks').select('*, stores(id,name,slug)').is('done_at', null).lte('due_date', t).order('due_date').limit(200),
     sb.from('stores').select('id,name,city,state,next_follow_up,status,channel,key_account,holdout,tags,extra').lte('next_follow_up', t).or('status.is.null,status.neq.skip').is('archived_at', null).order('next_follow_up').limit(200),
-    sb.from('timeline').select('id,kind,occurred_at,author,subject,body,store_id,stores(name)').order('occurred_at', { ascending: false }).limit(15),
+    sb.from('timeline').select('id,kind,occurred_at,author,subject,body,store_id,stores(name)').eq('internal', false).order('occurred_at', { ascending: false }).limit(15),
     sb.from('orders').select('*, stores(id,name)').order('ordered_at', { ascending: false }).limit(8),
   ]);
   [tasks, follow, recent, ordersRecent].forEach((r) => fail(r.error));
@@ -446,6 +446,7 @@ async function viewStore(id) {
   ${parent || kids.length ? `<div class="panel related-banner">${parent ? `Location of <b>${rl(parent)}</b>${sibs.length ? `. Other locations: ${sibs.map(rl).join(', ')}` : ''}` : `Parent account. Locations: ${kids.map(rl).join(', ')}`}</div>` : ''}
   <div class="grid2">
     <div>
+      <div class="panel story" id="story"></div>
       <form class="panel" id="addnote">
         <div class="row" style="margin-bottom:6px">
           <select name="kind">${['note', 'email', 'call', 'faire', 'mail'].map((k) => `<option value="${k}">${KINDS[k]}</option>`).join('')}</select>
@@ -459,8 +460,12 @@ async function viewStore(id) {
           <label class="small muted"><input type="checkbox" name="contacted" checked> Counts as contact</label>
           <span class="spacer"></span><button>Add to timeline</button></div>
       </form>
-      <div class="row"><h2>Timeline</h2><span class="spacer"></span>
+      <div class="row tl-head"><div class="tabs" role="tablist">
+          <button type="button" class="tab" data-tab="mine">Your story <span class="muted small" id="cnt-mine"></span></button>
+          <button type="button" class="tab" data-tab="claude">Claude's notes <span class="muted small" id="cnt-claude"></span></button></div>
+        <span class="spacer"></span>
         <select id="tlfilter"><option value="">Everything</option>${Object.entries(KINDS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>
+      <p class="muted small tl-hint" id="tlhint"></p>
       <div class="timeline" id="tl"></div>
     </div>
     <div>
@@ -514,20 +519,60 @@ async function viewStore(id) {
   </div>`;
 
   // timeline render
+  // Two tabs: "Your story" (what actually happened) and "Claude's notes" (Claude's working notes and reminders)
+  const isSample = (e) => e.kind === 'order' && /^\$0(\.00)?$/.test((e.body || '').trim());
+  const mine = tl.data.filter((e) => !e.internal), notes = tl.data.filter((e) => e.internal);
+  const renderStory = () => {
+    const samples = mine.filter(isSample), paid = orders.data.filter((o) => Number(o.total) > 0);
+    const lastCall = mine.find((e) => e.kind === 'call');
+    const facts = [
+      samples.length ? `Samples sent ${samples.length === 1 ? fmtDate(samples[0].occurred_at) : `${samples.length}× (last ${fmtDate(samples[0].occurred_at)})`}` : '',
+      paid.length ? `${paid.length} order${paid.length > 1 ? 's' : ''}, last ${fmtDate(paid[0].ordered_at)}` : 'No paid orders yet',
+      lastCall ? `Last call ${fmtDate(lastCall.occurred_at)}` : '',
+      s.last_contact ? `Last contact ${fmtDate(s.last_contact)}` : '',
+    ].filter(Boolean);
+    const next = s.next_follow_up ? `Next: ${fmtDate(s.next_follow_up)}${followReason(s) ? ' · ' + followReason(s) : ''}` : (openTasks[0] ? `Next: ${openTasks[0].title}${openTasks[0].due_date ? ' · ' + fmtDate(openTasks[0].due_date) : ''}` : 'No next step set');
+    document.getElementById('story').innerHTML = `
+      <div class="row"><h2 style="margin:0">The story so far</h2><span class="spacer"></span><button type="button" class="link small" id="editstory">${s.summary ? 'Edit' : 'Write it'}</button></div>
+      ${s.summary ? `<div class="story-text">${esc(s.summary)}</div>` : '<p class="muted small" style="margin:4px 0">No story yet. Claude writes a few plain lines here the next time it works this store, or click Write it.</p>'}
+      <div class="small muted story-facts">${facts.map(esc).join(' · ')}</div>
+      <div class="small story-next">${esc(next)}</div>`;
+    document.getElementById('editstory').onclick = () => {
+      const box = document.getElementById('story');
+      box.innerHTML = `<form class="stack"><textarea name="summary" style="min-height:90px" placeholder="A few plain lines: what happened and what's next">${esc(s.summary)}</textarea>
+        <div class="row"><button>Save</button><button type="button" class="ghost" data-cancel>Cancel</button></div></form>`;
+      const f = box.querySelector('form');
+      box.querySelector('[data-cancel]').onclick = renderStory;
+      f.onsubmit = async (ev) => { ev.preventDefault(); fail((await sb.from('stores').update({ summary: f.summary.value.trim() || null }).eq('id', id)).error); toast('Saved'); viewStore(id); };
+    };
+  };
+  renderStory();
+  let tab = sessionStorage.getItem('tltab') || 'mine';
   const renderTl = () => {
     const f = document.getElementById('tlfilter').value;
-    const rows = tl.data.filter((e) => !f || e.kind === f);
+    const rows = (tab === 'mine' ? mine : notes).filter((e) => !f || e.kind === f);
+    document.querySelectorAll('.tabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+    document.getElementById('cnt-mine').textContent = mine.length; document.getElementById('cnt-claude').textContent = notes.length;
+    document.getElementById('tlhint').textContent = tab === 'mine' ? '' : 'Claude\'s working notes: drafts, corrections, reminders, re-dated follow-ups. Not part of the store\'s story.';
     document.getElementById('tl').innerHTML = rows.map((e) => `
-      <div class="entry k-${esc(e.kind)}" data-entry="${e.id}">
-        <div class="meta"><b>${KINDS[e.kind] || esc(e.kind)}</b><span>${fmtDateTime(e.occurred_at)}</span>${e.author ? `<span>· ${esc(e.author)}</span>` : ''}
+      <div class="entry k-${esc(e.kind)}${e.internal ? ' internal' : ''}${isSample(e) ? ' sample' : ''}" data-entry="${e.id}">
+        <div class="meta"><b>${isSample(e) ? 'Samples sent' : KINDS[e.kind] || esc(e.kind)}</b><span>${fmtDateTime(e.occurred_at)}</span>${e.author ? `<span>· ${esc(e.author)}</span>` : ''}
           ${e.contact_id ? `<span>· ${esc(contacts.data.find((c) => c.id === e.contact_id)?.name || '')}</span>` : ''}
           <span class="spacer"></span>${e.source !== 'manual' ? `<span>${esc(e.source)}</span>` : ''}
+          <button class="link small move" data-move="${e.id}" title="${e.internal ? 'Show this in your story' : 'Move this to Claude\'s notes'}">${e.internal ? 'Move to my story' : 'Move to Claude\'s notes'}</button>
           <button class="link small" data-edit="${e.id}">Edit</button></div>
-        ${e.subject ? `<div class="subject">${esc(e.subject)}</div>` : ''}
-        ${e.body ? `<div class="body">${esc(e.body)}</div>` : ''}
-      </div>`).join('') || '<p class="muted">Nothing here yet.</p>';
+        ${e.subject ? `<div class="subject">${esc(isSample(e) ? e.subject.replace(/ order /, ' sample order ') : e.subject)}</div>` : ''}
+        ${e.body && !isSample(e) ? `<div class="body${tab === 'mine' && e.body.length > 220 ? ' clamp' : ''}">${esc(e.body)}</div>` : ''}
+      </div>`).join('') || `<p class="muted">${tab === 'mine' ? 'Nothing here yet.' : 'No notes from Claude.'}</p>`;
     document.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = () => editEntry(tl.data.find((x) => x.id === b.dataset.edit))));
+    document.querySelectorAll('#tl .body.clamp').forEach((b) => (b.onclick = () => b.classList.remove('clamp')));
+    document.querySelectorAll('[data-move]').forEach((b) => (b.onclick = async () => {
+      const e = tl.data.find((x) => x.id === b.dataset.move);
+      fail((await sb.from('timeline').update({ internal: !e.internal }).eq('id', e.id)).error);
+      toast(e.internal ? 'Moved to your story' : 'Moved to Claude\'s notes'); viewStore(id);
+    }));
   };
+  document.querySelectorAll('.tabs .tab').forEach((b) => (b.onclick = () => { tab = b.dataset.tab; sessionStorage.setItem('tltab', tab); renderTl(); }));
   document.getElementById('tlfilter').onchange = renderTl;
   renderTl();
 
@@ -539,13 +584,14 @@ async function viewStore(id) {
       <input type="datetime-local" name="when" value="${local}"></div>
       <input name="subject" value="${esc(e.subject)}" placeholder="Subject">
       <textarea name="body" style="min-height:140px">${esc(e.body)}</textarea>
+      <label class="small muted"><input type="checkbox" name="internal" ${e.internal ? 'checked' : ''}> Claude's note (keep it out of my story)</label>
       <div class="row"><button>Save</button><button type="button" class="ghost" data-cancel>Cancel</button><span class="spacer"></span><button type="button" class="danger" data-del>Delete</button></div></form>`;
     const f = box.querySelector('form');
     f.onsubmit = async (ev) => {
       ev.preventDefault();
       if (!f.when.value || isNaN(new Date(f.when.value))) return toast('Pick a date and time');
       if (!f.body.value.trim() && !f.subject.value.trim()) return toast('The note is empty. Use Delete to remove it.');
-      fail((await sb.from('timeline').update({ kind: f.kind.value, subject: f.subject.value || null, body: f.body.value, occurred_at: new Date(f.when.value).toISOString() }).eq('id', e.id)).error);
+      fail((await sb.from('timeline').update({ kind: f.kind.value, subject: f.subject.value || null, body: f.body.value, internal: f.internal.checked, occurred_at: new Date(f.when.value).toISOString() }).eq('id', e.id)).error);
       toast('Saved'); viewStore(id);
     };
     box.querySelector('[data-cancel]').onclick = renderTl;
@@ -674,13 +720,16 @@ async function viewOrders() {
 // ---------- Activity feed ----------
 async function viewActivity() {
   const seq = routeSeq;
-  const page = +(params().get('page') || 0);
-  const { data, error } = await sb.from('timeline').select('*, stores(id,name)').order('occurred_at', { ascending: false }).range(page * 50, page * 50 + 49); fail(error);
+  const page = +(params().get('page') || 0), all = params().get('notes') === '1';
+  let q = sb.from('timeline').select('*, stores(id,name)');
+  if (!all) q = q.eq('internal', false);
+  const { data, error } = await q.order('occurred_at', { ascending: false }).range(page * 50, page * 50 + 49); fail(error);
   if (seq !== routeSeq) return;
-  $app.innerHTML = `<h1>All activity</h1><div class="timeline">${data.map((e) => `
-    <div class="entry k-${esc(e.kind)}"><div class="meta"><b>${KINDS[e.kind] || esc(e.kind)}</b><a href="#/store/${e.store_id}">${esc(e.stores?.name || '')}</a><span>${fmtDateTime(e.occurred_at)}</span>${e.author ? `<span>· ${esc(e.author)}</span>` : ''}</div>
+  const qs = (p) => `#/activity?page=${p}${all ? '&notes=1' : ''}`;
+  $app.innerHTML = `<div class="row"><h1>All activity</h1><span class="spacer"></span><a href="#/activity${all ? '' : '?notes=1'}">${all ? 'Hide Claude\'s notes' : 'Include Claude\'s notes'}</a></div><div class="timeline">${data.map((e) => `
+    <div class="entry k-${esc(e.kind)}${e.internal ? ' internal' : ''}"><div class="meta"><b>${KINDS[e.kind] || esc(e.kind)}</b>${e.internal ? '<span>Claude\'s note</span>' : ''}<a href="#/store/${e.store_id}">${esc(e.stores?.name || '')}</a><span>${fmtDateTime(e.occurred_at)}</span>${e.author ? `<span>· ${esc(e.author)}</span>` : ''}</div>
     ${e.subject ? `<div class="subject">${esc(e.subject)}</div>` : ''}${e.body ? `<div class="body">${esc(e.body.length > 600 ? e.body.slice(0, 600) + '…' : e.body)}</div>` : ''}</div>`).join('')}</div>
-    <div class="pager">${page ? `<a href="#/activity?page=${page - 1}"><button class="ghost">← Newer</button></a>` : ''}${data.length === 50 ? `<a href="#/activity?page=${page + 1}"><button class="ghost">Older →</button></a>` : ''}</div>`;
+    <div class="pager">${page ? `<a href="${qs(page - 1)}"><button class="ghost">← Newer</button></a>` : ''}${data.length === 50 ? `<a href="${qs(page + 1)}"><button class="ghost">Older →</button></a>` : ''}</div>`;
 }
 
 // ---------- Search ----------

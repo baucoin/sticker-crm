@@ -199,3 +199,14 @@ create trigger orders_unarchive after insert on orders for each row execute func
 -- Related stores (11/9): one owner/chain with several locations. A location points at its parent account.
 alter table stores add column if not exists parent_id uuid references stores(id) on delete set null;
 create index if not exists stores_parent_idx on stores(parent_id);
+
+-- Two timeline tabs (12/15): "Your story" for Bryant vs "Claude's notes" (internal = true).
+-- stores.summary = "The story so far", a few plain lines shown at the top of Bryant's tab.
+alter table timeline add column if not exists internal boolean not null default false;
+alter table stores add column if not exists summary text;
+create index if not exists timeline_store_internal on timeline (store_id, internal, occurred_at desc);
+-- One-time backfill: Claude/tracker working notes move to Claude's tab. Real emails, calls, mail,
+-- Faire messages, orders, Highrise history and Bryant's own notes stay on his tab.
+update timeline set internal = true where
+  (kind in ('note','system','task') and (author ~* '^claude' or author in ('faire-chat','faire-email','faire-daily','daily-tasks','win-backs','Outreach Tracker')))
+  or (source = 'tracker' and coalesce(author,'') !~* '^bryant$');

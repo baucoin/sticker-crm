@@ -72,7 +72,9 @@ const STORE_FIELDS = {
   account_status: { type: 'string', enum: ['Active', 'Overdue', 'Lapsed', 'Dormant', 'Closed'] },
   status: { type: 'string', enum: ['not-contacted', 'contacted', 'replied', 'ordered', 'seasonal-hold', 'sample-hold', 'skip'] },
   key_account: { type: 'boolean' }, holdout: { type: 'boolean' }, tags: { type: 'array', items: { type: 'string' } },
-  background: { type: 'string' }, next_follow_up: { type: 'string', description: 'YYYY-MM-DD' }, pause_until: { type: 'string', description: 'YYYY-MM-DD' },
+  background: { type: 'string' },
+  summary: { type: 'string', description: "The story so far, shown at the top of Bryant's tab: 2-4 short plain sentences of what actually happened and what's next (e.g. \"Mailed samples Oct 26. Bryant called Nov 17: Marek wasn't sure they arrived, so we sent a fresh set to him. Next: call to see if they landed.\"). No ids, file paths, draft status or rules. Rewrite it whenever something real happens." },
+  next_follow_up: { type: 'string', description: 'YYYY-MM-DD' }, pause_until: { type: 'string', description: 'YYYY-MM-DD' },
 };
 const pick = (o, keys) => Object.fromEntries(Object.entries(o).filter(([k, v]) => keys.includes(k) && v !== undefined));
 
@@ -115,7 +117,7 @@ const TOOLS = [
         db(env, `contacts?store_id=eq.${s.id}&select=id,name,title,email,phone,background`),
         db(env, `tasks?store_id=eq.${s.id}&done_at=is.null&select=id,title,category,due_date&order=due_date`),
         db(env, `orders?store_id=eq.${s.id}&select=channel,order_no,ordered_at,total&order=ordered_at.desc&limit=50`),
-        db(env, `timeline?store_id=eq.${s.id}&select=id,kind,occurred_at,author,subject,body,source&order=occurred_at.desc&limit=${Math.min(a.timeline_limit || 40, 500)}`),
+        db(env, `timeline?store_id=eq.${s.id}&select=id,kind,occurred_at,author,subject,body,source,internal&order=occurred_at.desc&limit=${Math.min(a.timeline_limit || 40, 500)}`),
         db(env, `stores?or=(id.eq.${root},parent_id.eq.${root})&id=neq.${s.id}&select=id,name,city,state,parent_id`),
       ]);
       const related_stores = related.map((r) => ({ ...r, relation: r.id === s.parent_id ? 'parent account' : r.parent_id === s.id ? 'location of this store' : 'same parent account' }));
@@ -124,7 +126,7 @@ const TOOLS = [
   },
   {
     name: 'log_activity',
-    description: 'Add an entry to a store\'s timeline (note, email, call, Faire message, mail). Optionally sets the next follow-up date and marks the store as contacted. Use after every outreach or reply.',
+    description: 'Add an entry to a store\'s timeline (note, email, call, Faire message, mail). Optionally sets the next follow-up date and marks the store as contacted. Use after every outreach or reply. The timeline has two tabs. Bryant\'s tab ("Your story") is only what actually happened, each entry ONE short plain line: "Emailed Marek: fresh samples on the way", "Bryant called, Marek wasn\'t sure samples arrived", "Amy replied: will reorder in March". Claude\'s tab (internal: true) holds working detail: drafts and draft status, corrections, re-dated follow-ups, reminders, file paths, Gmail/draft ids, reasoning. When something real happens, log the short line for Bryant and, if needed, a separate internal note for the detail, and refresh the store summary.',
     inputSchema: { type: 'object', properties: {
       store: { type: 'string' }, kind: { type: 'string', enum: ['note', 'email', 'call', 'faire', 'mail', 'system'] },
       subject: { type: 'string' }, body: { type: 'string' }, occurred_at: { type: 'string', description: 'ISO date/time; defaults to now' },
@@ -132,14 +134,18 @@ const TOOLS = [
       counts_as_contact: { type: 'boolean', description: 'Update last contact date (default true for email/call/faire/mail)' },
       next_follow_up: { type: 'string', description: 'YYYY-MM-DD' }, status: STORE_FIELDS.status,
       contact_name: { type: 'string', description: 'Person at the store this was with (optional)' },
-      source_id: { type: 'string', description: 'Optional unique id (e.g. gmail:<message id>) so the same item is never logged twice' } },
+      source_id: { type: 'string', description: 'Optional unique id (e.g. gmail:<message id>) so the same item is never logged twice' },
+      internal: { type: 'boolean', description: "true = Claude's notes tab (working detail Bryant doesn't need). false = Bryant's tab (real emails, calls, mail, Faire messages, replies, samples). Default: true for notes/updates written by Claude, false otherwise." },
+      summary: { type: 'string', description: "Optional: also replace the store's 'story so far' (2-4 plain sentences, what happened + what's next)" } },
       required: ['store', 'kind', 'body'] },
     async run(env, a) {
       const s = await findStore(env, a.store);
       const when = a.occurred_at ? new Date(a.occurred_at).toISOString() : new Date().toISOString();
       let contact_id = null;
       if (a.contact_name) { const c = await db(env, `contacts?store_id=eq.${s.id}&name=ilike.*${enc(clean(a.contact_name))}*&select=id&limit=1`); contact_id = c[0]?.id || null; }
-      const row = { store_id: s.id, contact_id, kind: a.kind, subject: a.subject || null, body: a.body, occurred_at: when, author: a.author || 'Claude', source: 'claude', source_id: a.source_id || null };
+      const author = a.author || 'Claude';
+      const internal = a.internal ?? (['note', 'system'].includes(a.kind) && !/^bryant$/i.test(author));
+      const row = { store_id: s.id, contact_id, kind: a.kind, subject: a.subject || null, body: a.body, occurred_at: when, author, source: 'claude', source_id: a.source_id || null, internal };
       const ins = await db(env, `timeline${a.source_id ? '?on_conflict=source_id' : ''}`, { method: 'POST', body: row, prefer: a.source_id ? 'return=representation,resolution=ignore-duplicates' : undefined });
       const upd = {};
       const contact = a.counts_as_contact ?? ['email', 'call', 'faire', 'mail'].includes(a.kind);
@@ -147,9 +153,20 @@ const TOOLS = [
       if (contact && (!s.last_contact || day > s.last_contact)) upd.last_contact = day;
       if (a.status) upd.status = a.status; else if (contact && (!s.status || s.status === 'not-contacted')) upd.status = 'contacted';
       if (a.next_follow_up) upd.next_follow_up = a.next_follow_up;
+      if (a.summary) upd.summary = a.summary;
       if (contact && s.archived_at) upd.archived_at = null; // talking to them again brings them back
       if (Object.keys(upd).length) await db(env, `stores?id=eq.${s.id}`, { method: 'PATCH', body: upd });
       return { logged: ins?.[0] || 'already logged', store: s.name, store_updates: upd };
+    },
+  },
+  {
+    name: 'update_activity',
+    description: "Fix a timeline entry by id (from get_store): shorten its text for Bryant's tab, or move it between Bryant's tab and Claude's notes (internal).",
+    inputSchema: { type: 'object', properties: { id: { type: 'string' }, internal: { type: 'boolean' }, subject: { type: 'string' }, body: { type: 'string' } }, required: ['id'] },
+    async run(env, a) {
+      const upd = pick(a, ['internal', 'subject', 'body']);
+      if (!Object.keys(upd).length) throw new Error('Nothing to change');
+      return db(env, `timeline?id=eq.${enc(a.id)}`, { method: 'PATCH', body: upd });
     },
   },
   {
@@ -185,7 +202,7 @@ const TOOLS = [
       if (a.title) upd.title = a.title;
       const r = await db(env, `tasks?id=eq.${a.id}`, { method: 'PATCH', body: upd });
       if (a.done && r[0]?.store_id) await db(env, 'timeline?on_conflict=source_id', { method: 'POST', prefer: 'return=minimal,resolution=ignore-duplicates',
-        body: { store_id: r[0].store_id, kind: 'task', subject: 'Task done: ' + r[0].title, author: 'Claude', source: 'claude', source_id: 'taskdone:' + a.id } });
+        body: { store_id: r[0].store_id, kind: 'task', subject: 'Task done: ' + r[0].title, author: 'Claude', source: 'claude', source_id: 'taskdone:' + a.id, internal: true } });
       return r;
     },
   },
@@ -318,7 +335,7 @@ const TOOLS = [
     description: 'Latest timeline entries across all stores (what happened lately), optionally since a date or by author.',
     inputSchema: { type: 'object', properties: { since: { type: 'string' }, author: { type: 'string' }, limit: { type: 'number' } } },
     async run(env, a) {
-      return db(env, `timeline?select=kind,occurred_at,author,subject,body,store_id,stores(name)${a.since ? `&occurred_at=gte.${a.since}` : ''}${a.author ? `&author=ilike.${enc(a.author)}` : ''}&order=occurred_at.desc&limit=${Math.min(a.limit || 30, 200)}`);
+      return db(env, `timeline?select=kind,occurred_at,author,subject,body,internal,store_id,stores(name)${a.since ? `&occurred_at=gte.${a.since}` : ''}${a.author ? `&author=ilike.${enc(a.author)}` : ''}&order=occurred_at.desc&limit=${Math.min(a.limit || 30, 200)}`);
     },
   },
   {
