@@ -488,7 +488,6 @@ async function viewStore(id) {
           <select name="contact_id"><option value="">About the store</option>${contacts.data.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>
           <input type="datetime-local" name="when" title="When it happened (leave blank for now)">
         </div>
-        <input name="subject" placeholder="Subject (optional)" style="width:100%;margin-bottom:6px">
         <textarea name="body" placeholder="Add a note, paste an email, log a call…" required></textarea>
         <div class="row" style="margin-top:6px">
           <label class="small muted"><input type="checkbox" name="contacted" checked> Counts as contact</label>
@@ -611,7 +610,7 @@ async function viewStore(id) {
     box.innerHTML = `<form class="stack">
       <div class="row"><select name="kind">${Object.entries(KINDS).map(([k, v]) => `<option value="${k}" ${k === e.kind ? 'selected' : ''}>${v}</option>`).join('')}</select>
       <input type="datetime-local" name="when" value="${local}"></div>
-      <input name="subject" value="${esc(e.subject)}" placeholder="Subject">
+      ${e.subject ? `<input name="subject" value="${esc(e.subject)}" placeholder="Subject">` : '<input type="hidden" name="subject" value="">'}
       <textarea name="body" style="min-height:140px">${esc(e.body)}</textarea>
       <label class="small muted"><input type="checkbox" name="internal" ${e.internal ? 'checked' : ''}> Claude's note (keep it out of my story)</label>
       <div class="row"><button>Save</button><button type="button" class="ghost" data-cancel>Cancel</button><span class="spacer"></span><button type="button" class="danger" data-del>Delete</button></div></form>`;
@@ -631,7 +630,7 @@ async function viewStore(id) {
     ev.preventDefault(); const f = ev.target;
     if (!f.body.value.trim()) return toast('Type the note first');
     const when = f.when.value ? new Date(f.when.value).toISOString() : new Date().toISOString();
-    fail((await sb.from('timeline').insert({ store_id: id, contact_id: f.contact_id.value || null, kind: f.kind.value, subject: f.subject.value || null, body: f.body.value, occurred_at: when, author: 'Bryant', source: 'manual' })).error);
+    fail((await sb.from('timeline').insert({ store_id: id, contact_id: f.contact_id.value || null, kind: f.kind.value, body: f.body.value, occurred_at: when, author: 'Bryant', source: 'manual' })).error);
     const upd = {};
     const day = localDate(when);
     if (f.contacted.checked && (!s.last_contact || day > s.last_contact)) upd.last_contact = day;
