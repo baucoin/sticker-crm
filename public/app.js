@@ -34,7 +34,18 @@ const KINDS = { note: 'Note', email: 'Email', call: 'Call', faire: 'Faire messag
 const STATUSES = ['not-contacted', 'contacted', 'replied', 'ordered', 'seasonal-hold', 'sample-hold', 'skip'];
 const ACCOUNT = ['Active', 'Overdue', 'Lapsed', 'Dormant', 'Closed'];
 const CHANNELS = ['faire', 'direct', 'both', 'prospect'];
-const CATEGORIES = ['Follow-up', 'Email', 'Call', 'Ship', 'Sample', 'Meeting', 'Thank-you'];
+// Every follow-up says what to do. These four are the choices when setting one.
+const FU_TYPES = ['Call', 'Email', 'Faire', 'Other'];
+const FU_TITLE = { Call: 'Call', Email: 'Email', Faire: 'Faire message', Other: 'Follow up' };
+const CATEGORIES = [...FU_TYPES, 'Sample', 'Ship', 'Meeting', 'Thank-you'];
+// store id -> its next open task, so a follow-up date with no task can be flagged
+async function openTaskMap() {
+  const { data, error } = await sb.from('tasks').select('store_id,title,category,due_date').is('done_at', null).not('store_id', 'is', null).order('due_date', { nullsFirst: false }).limit(10000);
+  fail(error); const m = {}; data.forEach((t) => { m[t.store_id] ||= t; }); return m;
+}
+// put the next task on each store row; stores with no task go first
+function markTasks(rows, m) { rows.forEach((s) => { s._task = m[s.id] || null; }); return rows.sort((a, b) => (a._task ? 1 : 0) - (b._task ? 1 : 0)); }
+const typePicker = (name, cls = '') => `<div class="fu-types ${cls}" role="radiogroup">${FU_TYPES.map((t) => `<label class="fu-type"><input type="radio" name="${name}" value="${t}" required><span>${t}</span></label>`).join('')}</div>`;
 let me = null;
 
 function storeTags(s) {
@@ -174,15 +185,17 @@ async function viewToday() {
   const seq = routeSeq;
   document.body.classList.add('wide');
   const t = today();
-  const [tasks, follow, recent, ordersRecent] = await Promise.all([
+  const [tasks, follow, recent, ordersRecent, taskMap] = await Promise.all([
     sb.from('tasks').select('*, stores(id,name,slug)').is('done_at', null).lte('due_date', t).order('due_date').limit(200),
     sb.from('stores').select('id,name,city,state,next_follow_up,status,channel,key_account,holdout,tags,extra').lte('next_follow_up', t).or('status.is.null,status.neq.skip').is('archived_at', null).order('next_follow_up').limit(200),
     sb.from('timeline').select('id,kind,occurred_at,author,subject,body,store_id,stores(name)').eq('internal', false).order('occurred_at', { ascending: false }).limit(15),
     sb.from('orders').select('*, stores(id,name)').order('ordered_at', { ascending: false }).limit(8),
+    openTaskMap(),
   ]);
   [tasks, follow, recent, ordersRecent].forEach((r) => fail(r.error));
   // A store with a task due already shows under Tasks due, so don't list it twice
-  const taskStores = new Set(tasks.data.map((x) => x.store_id)); follow.data = follow.data.filter((x) => !taskStores.has(x.id));
+  const taskStores = new Set(tasks.data.map((x) => x.store_id)); follow.data = markTasks(follow.data.filter((x) => !taskStores.has(x.id)), taskMap);
+  const noTask = follow.data.filter((x) => !x._task).length;
   const wk = addDays(t, 7);
   const weekCount = (await sb.from('stores').select('id', { count: 'exact', head: true }).gt('next_follow_up', t).lte('next_follow_up', wk).or('status.is.null,status.neq.skip').is('archived_at', null)).count || 0;
   const upcoming = await sb.from('tasks').select('*, stores(id,name)').is('done_at', null).gt('due_date', t).order('due_date').limit(10);
@@ -199,7 +212,7 @@ async function viewToday() {
       <div class="panel today-panel"><h2 style="margin-top:0">Tasks due (${tasks.data.length})</h2>
         ${tasks.data.length ? tasks.data.map(taskRow).join('') : '<p class="muted">Nothing due. Nice.</p>'}
       </div>
-      <div class="panel today-panel"><div class="row"><h2 style="margin:0">Follow-ups due (${follow.data.length})</h2><span class="spacer"></span><a href="#/followups">Next 7 days: ${weekCount} →</a></div>
+      <div class="panel today-panel"><div class="row"><h2 style="margin:0">Follow-ups due (${follow.data.length})</h2>${noTask ? `<span class="notask-count">${noTask} need${noTask === 1 ? 's' : ''} a task</span>` : ''}<span class="spacer"></span><a href="#/followups">Next 7 days: ${weekCount} →</a></div>
         ${follow.data.length ? follow.data.map(followRow).join('') : '<p class="muted">No follow-ups due today.</p>'}
       </div>
     </div>
@@ -257,7 +270,7 @@ async function editTask(el, id, onChange) {
   el.innerHTML = `<form class="row" style="width:100%">
     <input name="title" value="${el.dataset.title}" required style="flex:1;min-width:140px">
     <input type="date" name="due" value="${el.dataset.due}">
-    <select name="category">${CATEGORIES.map((c) => `<option ${c === el.dataset.cat ? 'selected' : ''}>${c}</option>`).join('')}</select>
+    <select name="category">${[...CATEGORIES, ...(el.dataset.cat && !CATEGORIES.includes(el.dataset.cat) ? [el.dataset.cat] : [])].map((c) => `<option ${c === el.dataset.cat ? 'selected' : ''}>${c}</option>`).join('')}</select>
     <button>Save</button><button type="button" class="ghost" data-cancel>Cancel</button><button type="button" class="danger" data-del>Delete</button></form>`;
   const f = el.querySelector('form'); const redo = () => (onChange ? onChange() : route());
   f.onsubmit = async (e) => { e.preventDefault(); if (!f.title.value.trim()) return toast('A task needs a title');
@@ -268,9 +281,10 @@ async function editTask(el, id, onChange) {
 
 // The store's own follow-up date, drawn like a task row so the Next follow-up box is one list
 function storeFuRow(s, t) {
-  return `<div class="task" data-storefu="${s.id}">
+  return `<div class="task${t.noTask ? ' no-task' : ''}" data-storefu="${s.id}">
     <input type="checkbox" title="Mark done">
     <span class="task-body"><div class="task-title">${esc(t.title)}</div>
+      ${t.noTask ? '<div class="notask-msg">No task yet: pick Call, Email or Faire below and press Set follow-up.</div>' : ''}
       <div class="small muted"><span class="${dueClass(t.due_date)}">Due ${fmtDate(t.due_date)}</span> · <button class="link small task-change" data-toggle>Change</button></div>
       <div class="task-menu" hidden>
         <button class="ghost small" data-fuact="day">Move to tomorrow</button>
@@ -278,18 +292,26 @@ function storeFuRow(s, t) {
         <button class="ghost small" data-fuact="clear">Remove</button>
       </div></span></div>`;
 }
-const guessCategory = (t) => /^\s*(call|phone|ring)\b/i.test(t) ? 'Call' : /^\s*(email|e-mail|write)\b/i.test(t) ? 'Email' : /\bsamples?\b/i.test(t) ? 'Sample' : /^\s*(ship|send)\b/i.test(t) ? 'Ship' : /\b(thank)/i.test(t) ? 'Thank-you' : /\bmeet/i.test(t) ? 'Meeting' : 'Follow-up';
 function addDays(d, n) { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return x.toLocaleDateString('en-CA'); }
 function followReason(s) { const ex = s.extra || {}; return ex.nextTask || ex.lastNote || ''; }
 function followRow(s) {
-  const why = followReason(s);
-  return `<div class="task" data-fu="${s.id}" data-due="${esc(s.next_follow_up || '')}"><span class="task-body">
+  const why = followReason(s), nt = s._task, missing = s._task === null;
+  return `<div class="task${missing ? ' no-task' : ''}" data-fu="${s.id}" data-due="${esc(s.next_follow_up || '')}"><span class="task-body">
     <a class="task-store" href="#/store/${s.id}">${esc(s.name)}</a>
-    ${why ? `<div class="task-title">${esc(why)}</div>` : ''}
+    ${nt ? `<div class="task-title"><span class="type-badge">${esc(nt.category || 'Task')}</span> ${esc(nt.title)}${nt.due_date ? ` <span class="small ${dueClass(nt.due_date)}">· ${fmtDate(nt.due_date)}</span>` : ''}</div>` : ''}
+    ${missing ? `<div class="notask-msg">No task yet. What's next?</div><div class="fu-types small-types">${FU_TYPES.map((t) => `<button type="button" class="ghost small" data-futype="${t}">${t}</button>`).join('')}</div>` : ''}
+    ${why ? `<div class="small muted">${esc(why)}</div>` : ''}
     <div class="small muted"><span class="${dueClass(s.next_follow_up)}">${fmtDate(s.next_follow_up)}</span> · ${esc([s.city, s.state].filter(Boolean).join(', '))} · ${esc(s.channel || '')}${s.status ? ' · ' + esc(s.status) : ''} ${storeTags(s)}
       · <button class="link small" data-fuweek>Move a week later</button></div></span></div>`;
 }
 function bindFollowRows(redo) {
+  // One tap gives a flagged store its task: due on its follow-up date (or today if that has passed)
+  document.querySelectorAll('[data-fu] [data-futype]').forEach((b) => (b.onclick = async () => {
+    const el = b.closest('[data-fu]'); const type = b.dataset.futype; const d = el.dataset.due > today() ? el.dataset.due : today();
+    fail((await sb.from('tasks').insert({ store_id: el.dataset.fu, title: FU_TITLE[type], category: type, due_date: d, source: 'manual' })).error);
+    fail((await sb.from('stores').update({ next_follow_up: d }).eq('id', el.dataset.fu)).error);
+    toast(`${type} task added`); redo();
+  }));
   document.querySelectorAll('[data-fu] [data-fuweek]').forEach((b) => (b.onclick = async () => {
     const el = b.closest('[data-fu]'); const base = el.dataset.due > today() ? el.dataset.due : today(); const d = addDays(base, 7);
     fail((await sb.from('stores').update({ next_follow_up: d }).eq('id', el.dataset.fu)).error); toast('Moved to ' + fmtDate(d)); redo();
@@ -308,14 +330,17 @@ async function viewFollowups() {
   if (to) q = q.lte('next_follow_up', to);
   if (p.get('key')) q = q.eq('key_account', true);
   if (p.get('channel')) q = q.eq('channel', p.get('channel'));
-  const { data, count, error } = await q; fail(error);
+  const [{ data: all, count, error }, taskMap] = await Promise.all([q, openTaskMap()]); fail(error);
   if (seq !== routeSeq) return;
+  markTasks(all, taskMap); all.sort((a, b) => (a.next_follow_up < b.next_follow_up ? -1 : a.next_follow_up > b.next_follow_up ? 1 : 0) || ((a._task ? 1 : 0) - (b._task ? 1 : 0)));
+  const noTask = all.filter((x) => !x._task).length;
+  const data = p.get('notask') ? all.filter((x) => !x._task) : all;
   const link = (k, v, label) => { const n = params(); (n.get(k) === v || (k === 'range' && !n.get('range') && v === 'week')) ? (k !== 'range' && n.delete(k)) : n.set(k, v); const on = k === 'range' ? range === v : p.get(k) === v; return `<a class="chip ${on ? 'on' : ''}" href="#/followups?${n}">${label}</a>`; };
   const groups = {}; data.forEach((s) => (groups[s.next_follow_up] ||= []).push(s));
   $app.innerHTML = `<h1>Follow-ups</h1>
     <div class="panel"><div class="chips">${Object.entries(ranges).map(([k, v]) => link('range', k, v[0])).join(' ')}</div>
-    <div class="chips" style="margin-top:6px">${link('key', '1', '★ Key accounts')} ${link('channel', 'faire', 'Faire')} ${link('channel', 'direct', 'Direct')} ${link('channel', 'both', 'Faire + direct')} ${link('channel', 'prospect', 'Prospects')}</div></div>
-    <p class="muted small">${count} store${count === 1 ? '' : 's'}${count > 500 ? ' (showing the first 500)' : ''}. Tasks with due dates are on the Tasks page.</p>
+    <div class="chips" style="margin-top:6px">${link('key', '1', '★ Key accounts')} ${link('channel', 'faire', 'Faire')} ${link('channel', 'direct', 'Direct')} ${link('channel', 'both', 'Faire + direct')} ${link('channel', 'prospect', 'Prospects')} ${link('notask', '1', `<span class="danger-ink">Needs a task (${noTask})</span>`)}</div></div>
+    <p class="muted small">${count} store${count === 1 ? '' : 's'}${count > 500 ? ' (showing the first 500)' : ''}. Red ones have a date but nothing saying call, email or Faire: tap one to add it.</p>
     ${Object.entries(groups).map(([d, L]) => `<div class="panel"><h2 style="margin-top:0">${d === t ? 'Today' : fmtDate(d)} <span class="muted small">(${L.length})</span></h2>${L.map(followRow).join('')}</div>`).join('') || '<p class="muted">Nothing in this range.</p>'}`;
   bindFollowRows(viewFollowups);
 }
@@ -470,7 +495,7 @@ async function viewStore(id) {
   const rl = (r) => `<a href="#/store/${r.id}">${esc(r.name)}</a>${r.city ? ` <span class="muted small">${esc(r.city)}</span>` : ''}`;
   const openTasks = tasks.data.filter((t) => !t.done_at);
   // One list of what's next: open tasks plus the store's own follow-up date (hidden when a task already sits on that day)
-  const storeFu = s.next_follow_up && !openTasks.some((t) => t.due_date === s.next_follow_up) ? { storeFu: true, title: followReason(s) || 'Follow up', due_date: s.next_follow_up } : null;
+  const storeFu = s.next_follow_up && !openTasks.some((t) => t.due_date === s.next_follow_up) ? { storeFu: true, noTask: !openTasks.length, title: followReason(s) || 'Follow up', due_date: s.next_follow_up } : null;
   const upcoming = [...openTasks, ...(storeFu ? [storeFu] : [])].sort((a, b) => (a.due_date || '9999') < (b.due_date || '9999') ? -1 : 1);
   const spend = orders.data.reduce((a, o) => a + Number(o.total || 0), 0);
   const ex = s.extra || {};
@@ -524,7 +549,9 @@ async function viewStore(id) {
         <div id="tasklist">${upcoming.map((t, i) => `<div class="${i === 0 ? 'fu-first' : ''}">${t.storeFu ? storeFuRow(s, t) : taskRow(t)}</div>`).join('')}</div>
         <div id="donelist" hidden>${tasks.data.filter((t) => t.done_at).map((t) => taskRow(t)).join('')}</div>
         <form id="addtask" class="fu-add">
-          <input name="title" placeholder="What's next? (optional)">
+          <div class="small muted">What's next?</div>
+          ${typePicker('type')}
+          <input name="title" placeholder="Details (optional)">
           <div class="row"><input type="date" name="due" required value="${addDays(today(), 7)}"><button>Set follow-up</button></div>
           <div class="small muted fu-quick">${[['Tomorrow', 1], ['1 week', 7], ['2 weeks', 14], ['1 month', 30]].map(([l, n]) => `<button type="button" class="link small" data-qd="${n}">${l}</button>`).join(' · ')}</div>
         </form>
@@ -650,9 +677,11 @@ async function viewStore(id) {
   document.getElementById('addtask').onsubmit = async (ev) => {
     ev.preventDefault(); const f = ev.target; const title = f.title.value.trim(), d = f.due.value;
     if (!d) return toast('Pick a date');
-    if (title) fail((await sb.from('tasks').insert({ store_id: id, title, due_date: d, category: guessCategory(title), source: 'manual' })).error);
-    else fail((await sb.from('stores').update({ next_follow_up: d, ...(s.archived_at ? { archived_at: null } : {}) }).eq('id', id)).error);
-    toast('Follow-up set for ' + fmtDate(d)); viewStore(id);
+    const type = f.type.value; if (!type) return toast('Pick Call, Email, Faire or Other');
+    // Always a task that says what to do, and the store's follow-up date moves to it
+    fail((await sb.from('tasks').insert({ store_id: id, title: title || FU_TITLE[type], due_date: d, category: type, source: 'manual' })).error);
+    fail((await sb.from('stores').update({ next_follow_up: d, ...(s.archived_at ? { archived_at: null } : {}) }).eq('id', id)).error);
+    toast(`${type} set for ` + fmtDate(d)); viewStore(id);
   };
   document.querySelectorAll('[data-qd]').forEach((b) => (b.onclick = () => { document.querySelector('#addtask [name=due]').value = addDays(today(), +b.dataset.qd); }));
   document.getElementById('showdone').onclick = () => { const d = document.getElementById('donelist'); d.hidden = !d.hidden; };

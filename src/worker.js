@@ -52,6 +52,26 @@ const wordIlike = (cols, q) => { const W = qWords(q); if (W.length < 2) return o
 const orIlike = (cols, q) => 'or=(' + cols.map((c) => `${c}.ilike.${enc(`"%${likeEsc(q)}%"`)}`).join(',') + ')';
 const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Denver' });
 
+// Every follow-up date comes with a task that says what to do: Call, Email, Faire or Other.
+const FU_TYPES = ['Call', 'Email', 'Faire', 'Other'];
+const TASK_CATEGORIES = [...FU_TYPES, 'Sample', 'Ship', 'Meeting', 'Thank-you'];
+const FU_DEFAULT_TITLE = { Call: 'Call', Email: 'Email', Faire: 'Faire message', Other: 'Follow up' };
+const FU_FIELDS = {
+  follow_up_type: { type: 'string', enum: FU_TYPES, description: 'What the next follow-up is: Call, Email, Faire (message on Faire) or Other. Required whenever you set next_follow_up on a store with no open task: it creates (or moves) the store\'s follow-up task so the follow-up never sits there without saying what to do.' },
+  follow_up_what: { type: 'string', description: 'Optional task wording, e.g. "Call Amy: did samples land?". Defaults to the type.' },
+};
+const openTasksFor = (env, storeId) => db(env, `tasks?store_id=eq.${storeId}&done_at=is.null&select=id,title,category,due_date,source&order=due_date.asc.nullslast`);
+// Create the store's follow-up task, or move the one already made for a follow-up
+async function setFollowUpTask(env, s, date, type, what) {
+  const open = await openTasksFor(env, s.id);
+  const mine = open.find((t) => t.source === 'followup');
+  const body = { title: what || FU_DEFAULT_TITLE[type], category: type, due_date: date };
+  const r = mine ? await db(env, `tasks?id=eq.${mine.id}`, { method: 'PATCH', body })
+    : await db(env, 'tasks', { method: 'POST', body: { ...body, store_id: s.id, source: 'followup' } });
+  return r[0];
+}
+const NEEDS_TASK = (name) => `${name} has a follow-up date but no open task saying what to do. Call again with follow_up_type (Call, Email, Faire or Other), or use create_task.`;
+
 async function findStore(env, ref) {
   if (!ref) throw new Error('store is required (id, slug or name)');
   if (/^[0-9a-f-]{36}$/.test(ref)) { const r = await db(env, `stores?id=eq.${ref}&select=*`); if (r[0]) return r[0]; }
@@ -76,6 +96,14 @@ const STORE_FIELDS = {
   summary: { type: 'string', description: "The story so far, shown at the top of Bryant's tab: 2-4 short plain sentences of what actually happened and what's next (e.g. \"Mailed samples Oct 26. Bryant called Nov 17: Marek wasn't sure they arrived, so we sent a fresh set to him. Next: call to see if they landed.\"). No ids, file paths, draft status or rules. Rewrite it whenever something real happens." },
   next_follow_up: { type: 'string', description: 'YYYY-MM-DD' }, pause_until: { type: 'string', description: 'YYYY-MM-DD' },
 };
+// After a tool sets next_follow_up: make/move the typed task, or warn when the store is left with no task
+async function followUpTaskFor(env, s, a) {
+  if (a.follow_up_type && !FU_TYPES.includes(a.follow_up_type)) throw new Error(`follow_up_type must be one of: ${FU_TYPES.join(', ')}`);
+  if (!a.next_follow_up) return a.follow_up_type ? { warning: 'follow_up_type only works together with next_follow_up.' } : {};
+  if (a.follow_up_type) return { follow_up_task: await setFollowUpTask(env, s, a.next_follow_up, a.follow_up_type, a.follow_up_what) };
+  const open = await openTasksFor(env, s.id);
+  return open.length ? {} : { warning: NEEDS_TASK(s.name) };
+}
 const pick = (o, keys) => Object.fromEntries(Object.entries(o).filter(([k, v]) => keys.includes(k) && v !== undefined));
 
 const TOOLS = [
@@ -132,7 +160,7 @@ const TOOLS = [
       subject: { type: 'string' }, body: { type: 'string' }, occurred_at: { type: 'string', description: 'ISO date/time; defaults to now' },
       author: { type: 'string', description: 'Who did it, e.g. Bryant, Claude, faire-daily. Defaults to Claude' },
       counts_as_contact: { type: 'boolean', description: 'Update last contact date (default true for email/call/faire/mail)' },
-      next_follow_up: { type: 'string', description: 'YYYY-MM-DD' }, status: STORE_FIELDS.status,
+      next_follow_up: { type: 'string', description: 'YYYY-MM-DD' }, ...FU_FIELDS, status: STORE_FIELDS.status,
       contact_name: { type: 'string', description: 'Person at the store this was with (optional)' },
       source_id: { type: 'string', description: 'Optional unique id (e.g. gmail:<message id>) so the same item is never logged twice' },
       internal: { type: 'boolean', description: "true = Claude's notes tab (working detail Bryant doesn't need). false = Bryant's tab (real emails, calls, mail, Faire messages, replies, samples). Default: true for notes/updates written by Claude, false otherwise." },
@@ -156,7 +184,8 @@ const TOOLS = [
       if (a.summary) upd.summary = a.summary;
       if (contact && s.archived_at) upd.archived_at = null; // talking to them again brings them back
       if (Object.keys(upd).length) await db(env, `stores?id=eq.${s.id}`, { method: 'PATCH', body: upd });
-      return { logged: ins?.[0] || 'already logged', store: s.name, store_updates: upd };
+      const fu = await followUpTaskFor(env, s, a);
+      return { logged: ins?.[0] || 'already logged', store: s.name, store_updates: upd, ...fu };
     },
   },
   {
@@ -171,24 +200,42 @@ const TOOLS = [
   },
   {
     name: 'list_due',
-    description: 'What needs doing: open tasks due by a date (default today, America/Denver) and stores whose follow-up date has arrived.',
+    description: 'What needs doing: open tasks due by a date (default today, America/Denver) and stores whose follow-up date has arrived. Each follow-up shows its next open task (type Call/Email/Faire/Other). Stores in needs_task have a follow-up date but NO task saying what to do: read the store (get_store), decide Call, Email or Faire, and set it with create_task or follow_up_type before acting. Never build a call list from a task with no store; check each store\'s own record.',
     inputSchema: { type: 'object', properties: { through: { type: 'string', description: 'YYYY-MM-DD, default today' } } },
     async run(env, a) {
       const d = a.through || today();
-      const [tasks, stores] = await Promise.all([
+      const [tasks, stores, open] = await Promise.all([
         db(env, `tasks?done_at=is.null&due_date=lte.${d}&select=id,title,category,due_date,store_id,stores(name)&order=due_date&limit=300`),
-        db(env, `stores?next_follow_up=lte.${d}&archived_at=is.null&select=id,name,city,state,channel,status,key_account,next_follow_up,last_contact&order=next_follow_up&limit=300`),
+        db(env, `stores?next_follow_up=lte.${d}&archived_at=is.null&or=(status.is.null,status.neq.skip)&select=id,name,city,state,channel,status,key_account,next_follow_up,last_contact&order=next_follow_up&limit=300`),
+        db(env, `tasks?done_at=is.null&store_id=not.is.null&select=store_id,title,category,due_date&order=due_date.asc.nullslast&limit=10000`),
       ]);
-      return { through: d, tasks, follow_ups: stores };
+      const next = {}; open.forEach((t) => { next[t.store_id] ||= t; });
+      const follow_ups = stores.map((s) => next[s.id] ? { ...s, next_task: next[s.id] } : { ...s, missing_task: true });
+      const needs_task = follow_ups.filter((s) => s.missing_task).map((s) => ({ id: s.id, name: s.name, city: s.city, state: s.state, channel: s.channel, next_follow_up: s.next_follow_up }));
+      const out = { through: d, tasks: tasks.map((t) => ({ ...t, type: t.category, ...(t.store_id ? {} : { no_store: true }) })), follow_ups, needs_task };
+      if (needs_task.length) out.warning = `${needs_task.length} store(s) have a follow-up due but no task saying whether to call, email or message on Faire. Check each one's own record (get_store) and give it a typed task before putting it on any list.`;
+      if (tasks.some((t) => !t.store_id)) out.no_store_warning = 'Tasks marked no_store are not tied to a store (old multi-store lists). Do not work from them: check each store\'s own record, then close them.';
+      return out;
     },
   },
   {
     name: 'create_task',
-    description: 'Create a task (optionally on a store) with a due date.',
-    inputSchema: { type: 'object', properties: { store: { type: 'string' }, title: { type: 'string' }, due_date: { type: 'string', description: 'YYYY-MM-DD' }, category: { type: 'string', description: 'Follow-up, Email, Call, Ship, Sample, Meeting, Thank-you' } }, required: ['title'] },
+    description: 'Create a task on ONE store with a due date and a type (Call, Email, Faire or Other). Tasks must belong to a store: for a call list covering several stores, make one task per store, never one umbrella task. Only a reminder about the business itself (e.g. review Faire ads) may skip the store, with business_task: true. Also sets the store\'s next follow-up date to this task when the store has no other open task or its date has passed.',
+    inputSchema: { type: 'object', properties: { store: { type: 'string', description: 'Store id, slug or name (required)' }, title: { type: 'string' }, due_date: { type: 'string', description: 'YYYY-MM-DD' }, category: { type: 'string', enum: TASK_CATEGORIES, description: 'Call, Email, Faire (message on Faire) or Other; Sample/Ship/Meeting/Thank-you also allowed' },
+      business_task: { type: 'boolean', description: 'Only for a reminder not about any store (e.g. review Faire ads). Never for calls, emails or Faire messages to stores.' } }, required: ['title', 'category', 'due_date'] },
     async run(env, a) {
-      const s = a.store ? await findStore(env, a.store) : null;
-      return db(env, 'tasks', { method: 'POST', body: { store_id: s?.id || null, title: a.title, due_date: a.due_date || null, category: a.category || 'Follow-up', source: 'claude' } });
+      const cat = TASK_CATEGORIES.find((c) => c.toLowerCase() === String(a.category || '').toLowerCase());
+      if (!cat) throw new Error(`category must be one of: ${TASK_CATEGORIES.join(', ')}`);
+      if (!a.store) {
+        if (!a.business_task || ['Call', 'Email', 'Faire'].includes(cat)) throw new Error('Every store task needs a store. For several stores, create one task per store (never one list task). Only a business reminder that is about no store may use business_task: true.');
+        return db(env, 'tasks', { method: 'POST', body: { store_id: null, title: a.title, due_date: a.due_date || null, category: cat, source: 'claude' } });
+      }
+      const s = await findStore(env, a.store);
+      const others = await openTasksFor(env, s.id);
+      const r = await db(env, 'tasks', { method: 'POST', body: { store_id: s.id, title: a.title, due_date: a.due_date || null, category: cat, source: 'claude' } });
+      if (a.due_date && (!s.next_follow_up || s.next_follow_up < today() || !others.length || a.due_date < s.next_follow_up))
+        await db(env, `stores?id=eq.${s.id}`, { method: 'PATCH', body: { next_follow_up: a.due_date } });
+      return r;
     },
   },
   {
@@ -203,6 +250,8 @@ const TOOLS = [
       const r = await db(env, `tasks?id=eq.${a.id}`, { method: 'PATCH', body: upd });
       if (a.done && r[0]?.store_id) await db(env, 'timeline?on_conflict=source_id', { method: 'POST', prefer: 'return=minimal,resolution=ignore-duplicates',
         body: { store_id: r[0].store_id, kind: 'task', subject: 'Task done: ' + r[0].title, author: 'Claude', source: 'claude', source_id: 'taskdone:' + a.id, internal: true } });
+      if (a.done && r[0]?.store_id && !(await openTasksFor(env, r[0].store_id)).length)
+        return { task: r[0], next_step: 'This store has no open task now. Set its next follow-up with a type (create_task, or log_activity/update_store with next_follow_up + follow_up_type), unless the store said no.' };
       return r;
     },
   },
@@ -219,7 +268,7 @@ const TOOLS = [
   {
     name: 'update_store',
     description: 'Change a store\'s fields: status, account status, channel, follow-up date, tags, key account, holdout, archived, contact info, background.',
-    inputSchema: { type: 'object', properties: { store: { type: 'string' }, ...STORE_FIELDS, archived: { type: 'boolean', description: 'Archive (hide from lists) or bring back' }, parent_store: { type: 'string', description: 'Link this store as a location of another store (id, slug or name); empty string unlinks' }, add_tags: { type: 'array', items: { type: 'string' } }, remove_tags: { type: 'array', items: { type: 'string' } } }, required: ['store'] },
+    inputSchema: { type: 'object', properties: { store: { type: 'string' }, ...STORE_FIELDS, ...FU_FIELDS, archived: { type: 'boolean', description: 'Archive (hide from lists) or bring back' }, parent_store: { type: 'string', description: 'Link this store as a location of another store (id, slug or name); empty string unlinks' }, add_tags: { type: 'array', items: { type: 'string' } }, remove_tags: { type: 'array', items: { type: 'string' } } }, required: ['store'] },
     async run(env, a) {
       const s = await findStore(env, a.store);
       const upd = pick(a, Object.keys(STORE_FIELDS));
@@ -230,7 +279,9 @@ const TOOLS = [
         (a.add_tags || []).forEach((x) => t.add(x)); (a.remove_tags || []).forEach((x) => t.delete(x));
         upd.tags = [...t];
       }
-      return db(env, `stores?id=eq.${s.id}`, { method: 'PATCH', body: upd });
+      const r = await db(env, `stores?id=eq.${s.id}`, { method: 'PATCH', body: upd });
+      const fu = await followUpTaskFor(env, s, a);
+      return Object.keys(fu).length ? { store: r[0], ...fu } : r;
     },
   },
   {
