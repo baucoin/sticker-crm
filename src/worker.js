@@ -2,6 +2,8 @@
 // so Claude can read and log to the CRM. Secrets (set with `wrangler secret put`):
 //   SUPABASE_URL, SUPABASE_ANON_KEY, CRM_KEY (matches private.settings crm_key), MCP_SECRET
 
+import { checkEmail, addresses, fingerprint, KINDS } from './message_check.js';
+
 const SERVER_INFO = { name: 'sticker-art-crm', version: '1.1.0' };
 
 export default {
@@ -186,6 +188,49 @@ const TOOLS = [
       if (Object.keys(upd).length) await db(env, `stores?id=eq.${s.id}`, { method: 'PATCH', body: upd });
       const fu = await followUpTaskFor(env, s, a);
       return { logged: ins?.[0] || 'already logged', store: s.name, store_updates: upd, ...fu };
+    },
+  },
+  {
+    name: 'check_email',
+    description: 'Pre-send check. Run it on EVERY email to a store before it is sent, scheduled or called ready, with the HTML body as Gmail has it. Checks the clear-cut rules in code (right address, contact gap, holds, key accounts, links, password line, photo order, sign-off, banned words) against the store\'s CRM record, and records the result. pass: false lists what to fix; fix it and run it again. After 3 failed tries stop and show Bryant. Voice is still your job: read the email against the bryant-voice skill first, then quote the lines you relied on in voice. If the wording changes after a pass, check it again.',
+    inputSchema: { type: 'object', properties: {
+      store: { type: 'string', description: 'Store id, slug or name' }, to: { type: 'string', description: 'Recipient address(es), comma separated, copied from the draft' },
+      kind: { type: 'string', enum: Object.keys(KINDS), description: Object.entries(KINDS).map(([k, v]) => `${k}: ${v}`).join('; ') },
+      subject: { type: 'string' }, html: { type: 'string', description: 'HTML body of the draft' },
+      attachments: { type: 'array', items: { type: 'string' }, description: 'Photo file names' },
+      voice: { type: 'object', description: 'Exact lines from the email: opening (first line), ask (the one next step), personal (the line only this store could get; check-ins and after-call emails)', properties: { opening: { type: 'string' }, ask: { type: 'string' }, personal: { type: 'string' } } },
+      bryant_ok: { type: 'string', description: 'Bryant\'s own words approving this exact email. Needed for key accounts and for writing sooner than the minimum gap. Never fill this in without them.' },
+      author: { type: 'string', description: 'Which thread is sending' } }, required: ['store', 'to', 'kind', 'html'] },
+    async run(env, a) {
+      const s = await findStore(env, a.store);
+      const [contacts, orders, touches] = await Promise.all([
+        db(env, `contacts?store_id=eq.${s.id}&select=name,email`),
+        db(env, `orders?store_id=eq.${s.id}&select=channel,total,ordered_at`),
+        db(env, `timeline?store_id=eq.${s.id}&kind=in.(email,call,faire)&internal=is.false&select=id&limit=3`),
+      ]);
+      const store = { ...s, orders, contact_names: contacts.map((c) => c.name), emails: [s.email, ...contacts.map((c) => c.email)].filter(Boolean).flatMap(addresses), known: touches.length >= 3 };
+      const r = checkEmail(a, store, today());
+      const line = r.pass ? `Email check passed (${a.kind}) to ${a.to}` : `Email check failed (${a.kind}) to ${a.to}: ${r.fix.join(' ')}`;
+      await db(env, 'timeline', { method: 'POST', prefer: 'return=minimal', body: { store_id: s.id, kind: 'system', subject: a.subject || null, body: line, author: a.author || 'Claude', source: 'email-check', internal: true,
+        meta: { pass: r.pass, to: addresses(a.to), kind: a.kind, fingerprint: r.fingerprint, fix: r.fix, look: r.look, voice: a.voice || null, bryant_ok: a.bryant_ok || null } } });
+      return { store: s.name, ...r };
+    },
+  },
+  {
+    name: 'audit_sent_emails',
+    description: 'Did every sent email pass check_email first? Pass the store emails from Gmail Sent (e.g. since the last brief). Lists any with no passing check, or whose wording changed after it passed. Emails Bryant wrote or edited himself will show up here too; leave those out of the report.',
+    inputSchema: { type: 'object', properties: { emails: { type: 'array', items: { type: 'object', properties: { to: { type: 'string' }, subject: { type: 'string' }, html: { type: 'string', description: 'Optional; needed to spot wording changed after the check' } }, required: ['to'] } }, days: { type: 'number', description: 'How far back a check may be (default 14)' } }, required: ['emails'] },
+    async run(env, a) {
+      const since = new Date(Date.now() - (a.days || 14) * 864e5).toISOString();
+      const checks = await db(env, `timeline?source=eq.email-check&occurred_at=gte.${since}&select=meta,occurred_at&order=occurred_at.desc&limit=2000`);
+      const passed = checks.filter((c) => c.meta?.pass);
+      const unchecked = [], changed = [];
+      for (const e of a.emails) {
+        const mine = passed.filter((c) => addresses(e.to).every((t) => c.meta.to.includes(t)));
+        if (!mine.length) unchecked.push({ to: e.to, subject: e.subject });
+        else if (e.html && !mine.some((c) => c.meta.fingerprint === fingerprint(e.html))) changed.push({ to: e.to, subject: e.subject });
+      }
+      return { report: `Email check: ${a.emails.length - unchecked.length - changed.length} of ${a.emails.length} sent emails passed as sent.`, unchecked, changed_after_check: changed };
     },
   },
   {
